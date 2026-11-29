@@ -28,7 +28,20 @@ A binding's declaration `Identifier` is the summary node for every value the bin
 - **Writes go in.** The value written flows to the declaration: `init → x(decl)`, `AssignmentExpression → x(decl)`.
 - **Reads come out.** Each read occurrence gets an edge from the declaration: `x(decl) → x(use)`. A `REFERS_TO` that isn't a read, such as an assignment's left side or `export { x }`, gets no such edge.
 
-So every write reaches every read, wherever they are in the code. That's an over-approximation, which is the intent. It can't miss a flow that the per-file program allows, and it doesn't pretend to track order. Reaching definitions or SSA can refine it later.
+So every write reaches every read, wherever they are in the code. That's an over-approximation, which is the intent. It can't miss a flow that the per-file program allows. The one refinement is [reaching definitions for straight-line writes](#straight-line-writes), below.
+
+### Straight-line writes
+
+Minified code reuses short names, and a parameter or local is often overwritten with a value built from it (`t = new RegExp("[?&]" + t + "=").exec(location.search)`) or replaced by something else before it's used (`e = storage.getItem(k); ...; e = function () {...}; setTimeout(e, 10)`). With one summary node, the new value flows back into the read that built it, and the old one reaches the later read.
+
+So a function's local binding gets reaching definitions when nothing else can change it behind the code's back: no nested function reads or writes it, and it has two values to tell apart (two writes, or a parameter and a write). A write is *precise* when it runs unconditionally within a block of the function (the body or any `{ ... }`): a statement of the block, an element of a comma sequence, the right side of another assignment, an `if`/`return`/`throw` test, or an initialiser.
+
+- A precise write flows straight to the reads in its block that start after it ends: control can't reach them without passing it. A read gets the last such write.
+- A read also gets the declaration when another write may come between: one that ends after the reaching write and starts before the read, or one later in a loop around the read.
+- Every write still flows to the declaration, except a precise write in the function body itself. The body runs once per call, so a read before that write can't see it, and every read after it is reached directly.
+- A read inside a write's own right side starts before the write ends, so the write never feeds it.
+
+Writes in a branch without a block, a loop header, a default value or `++`, parameters' arguments, and every binding of the global or module scope keep the summary model.
 
 It also means cycles are normal. `x = x + 1` gives `x(decl) → x(use) → x + 1 → x = x + 1 → x(decl)`. Path queries need cycle protection. Ladybug's `ACYCLIC` (no repeated node) or `TRAIL` (no repeated edge) path semantics do this:
 

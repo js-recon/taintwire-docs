@@ -81,6 +81,7 @@ interface PGSelector {
   maxHops?: number;
   interceptors?: PGCypher[];
   confinements?: PGCypher[];
+  exclusions?: PGCypher[];
 }
 
 interface PGRule {
@@ -104,6 +105,7 @@ interface PGRule {
 | `maxHops`      | The longest flow kept. Defaults to 8.                                                                                                                                                                                                                                                                                                                                                                           |
 | `interceptors` | What could stop a value at this sink. The queries run once per finding of a selector in `return` that has `from`, and their rows go on the finding as `interceptors`. See [Interceptors](#interceptors).                                                                                                                                                                                                        |
 | `confinements` | How the value ends up in this sink: the fixed structure around the tainted part, such as a same-origin path or a query string. Run like `interceptors`, and their rows go on the finding as `confinements`. See [Confinements](#confinements).                                                                                                                                                                  |
+| `exclusions`   | What makes a finding moot: a flow that can't run, such as a sink in a fallback branch for browsers without `JSON`. Run like `interceptors`, with the same parameters; any row drops the finding for that source. See [Exclusions](#exclusions).                                                                                                                                                              |
 | `return`       | A rule's findings: the union of these selectors' rows, without duplicates. A bare `PGCypher` counts as a selector of one query.                                                                                                                                                                                                                                                                                 |
 
 Every query must `RETURN id`. A selector whose rows become findings (in `return`) or sources (in `from`) must also return `file, line, col`; one used only through `uses` can return just `id`. A missing column is a runtime error for its rule. A label with no table in the graph (an AST type that never occurs in it) gives no rows, not an error.
@@ -118,6 +120,7 @@ An interceptor is something on the path that could stop a value from reaching th
 | `$source` | The source node id.                                                                                |
 | `$flow`   | The source, the expressions wrapping it (as `lenient` widens a source), and every node they reach. |
 | `$found`  | The ids that the selector's earlier interceptor queries returned, in order.                        |
+| `$path`   | The node ids from the source to the sink, in order, as for [confinements](#confinements). Traced only when a query names it. |
 
 An interceptor query must `RETURN id, file, line, col, kind, text`. Rows are deduplicated and sorted by position. `$found` lets a query build on the earlier ones: one query finds the `if` tests that read the tainted value, and a later one looks inside them for `x.indexOf("http:") > -1`. The [taintwire-queries](https://github.com/js-recon/taintwire-queries) pack's `lib/interceptors.pgq` is a full set.
 
@@ -136,6 +139,8 @@ RETURN t.id AS id, 'if' AS kind, 'must be true' AS text, t.file AS file, t.line 
 ```
 
 `$flow` follows one widening round, not the four of `deep`, so a value that passes two opaque calls before the condition isn't in it.
+
+`$path` is for sanitizers: `$flow` holds every node the source reaches, so a call such as `Number(x)` in it may sit on a different branch than the sink's value. A query that requires the call on `$path` (or between two consecutive `$path` nodes, where the flow jumped over a call that wraps the value) only reports a sanitizer the value really passes. The pack's `lib/interceptors.pgq` reports guards (`if`, `ternary`, `and-or`, `early-exit`, `switch`, `parse`, `string`), checks on the tainted value in them (`check`), and sanitizers on `$path` (`sanitizer`: number, html, url-encoded, regex-escaped, fixed alternatives).
 
 ### Confinements
 
@@ -197,6 +202,12 @@ loadPgq(files: string[], opts?: { root?: string; timeoutMs?: number }): Promise<
 
 Evaluates the files in the sandbox and validates each file's default export. A file without a default export is a library: it contributes no rules, but its errors are still reported. Rules from a file with any error are left out. Every message in `errors` starts with the file path. A rule id that two files share is an error. `root` overrides the query pack folder.
 
+### Exclusions
+
+An exclusion drops a finding whose flow can't run: the sink sits in the branch a current browser never takes, or inside a library entry point the app never calls. A sink selector lists them in `exclusions`. Each query runs once per finding with the interceptor parameters (`$sink`, `$source`, `$flow`, `$found`, `$path`) and must `RETURN id, file, line, col, kind, text`. If any query returns a row, the finding is dropped for that source; another source that reaches the same sink can still report it. The pack's `lib/env.pgq` drops sinks in fallbacks for missing browser features (`X.JSON ? X.JSON.parse(r) : eval(r)`), under old-IE tests, and inside a `.load(url)` implementation that nothing calls with a URL.
+
+Use exclusions only for flows that can't run. A condition an attacker might meet belongs in `interceptors`, where the finding stays visible.
+
 ### `validatePgq()`
 
 ```ts
@@ -207,8 +218,8 @@ Checks a rule, or a list of rules, that you built yourself. An empty array means
 
 - the field types and the severity
 - that queries are non-empty
-- that `maxHops` is a non-negative integer, and that `mode`, `maxHops`, `interceptors` and `confinements` only appear with `from`
-- that an interceptor query uses no parameters other than `$sink`, `$source`, `$flow` and `$found`, and a confinement query none other than `$sink`, `$source`, `$flow` and `$path`
+- that `maxHops` is a non-negative integer, and that `mode`, `maxHops`, `interceptors`, `confinements` and `exclusions` only appear with `from`
+- that an interceptor or exclusion query uses no parameters other than `$sink`, `$source`, `$flow`, `$found` and `$path`, and a confinement query none other than `$sink`, `$source`, `$flow` and `$path`
 - that every `$name` in a query has an entry in `uses` (names inside strings and comments don't count)
 - that no selector depends on itself through `uses` or `from`
 - that rule ids are unique
