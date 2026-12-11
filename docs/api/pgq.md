@@ -122,7 +122,7 @@ An interceptor is something on the path that could stop a value from reaching th
 | `$found`  | The ids that the selector's earlier interceptor queries returned, in order.                        |
 | `$path`   | The node ids from the source to the sink, in order, as for [confinements](#confinements). Traced only when a query names it. |
 
-An interceptor query must `RETURN id, file, line, col, kind, text`. Rows are deduplicated and sorted by position. `$found` lets a query build on the earlier ones: one query finds the `if` tests that read the tainted value, and a later one looks inside them for `x.indexOf("http:") > -1`. The [taintwire-queries](https://github.com/js-recon/taintwire-queries) pack's `lib/interceptors.pgq` is a full set.
+An interceptor query must `RETURN id, file, line, col, kind, text`, and may return a [`barrier`](#barriers). Rows are deduplicated and sorted by position. `$found` lets a query build on the earlier ones: one query finds the `if` tests that read the tainted value, and a later one looks inside them for `x.indexOf("http:") > -1`. The [taintwire-queries](https://github.com/js-recon/taintwire-queries) pack's `lib/interceptors.pgq` is a full set.
 
 ```ts
 export const sink: PGSelector = {
@@ -153,7 +153,7 @@ A confinement describes how the value ends up in the sink: the fixed structure a
 | `$flow`   | Every node the source reaches, as `deep` follows it: a source behind `new URLSearchParams(location.search).get("q")` reaches the same nodes as the rule. |
 | `$path`   | The node ids from the source to the sink, in order. When the flow ends inside the sink expression, the path closes with the expressions up to the sink.  |
 
-A confinement query must `RETURN id, file, line, col, kind, text`. Rows are deduplicated and sorted by position. `$path` lets a query look at a string join anywhere on the way, not only at the sink: `list_position($path, n.id)` gives a node's place on it, so a query can pick the join nearest the sink. The [taintwire-queries](https://github.com/js-recon/taintwire-queries) pack's `lib/confinements.pgq` reports `path`, `query`, `fragment`, `origin`, `selector` and `sink` confinements.
+A confinement query must `RETURN id, file, line, col, kind, text`, and may return a [`barrier`](#barriers). Rows are deduplicated and sorted by position. `$path` lets a query look at a string join anywhere on the way, not only at the sink: `list_position($path, n.id)` gives a node's place on it, so a query can pick the join nearest the sink. The [taintwire-queries](https://github.com/js-recon/taintwire-queries) pack's `lib/confinements.pgq` reports `path`, `query`, `fragment`, `origin`, `selector` and `sink` confinements.
 
 ```ts
 export const sink: PGSelector = {
@@ -167,6 +167,17 @@ RETURN c.id AS id, 'sink' AS kind, p.name + ': same-origin URLs only' AS text, c
   ],
   cypher: [/* ... */],
 };
+```
+
+### Barriers
+
+An interceptor or confinement row may also `RETURN barrier`: a string when the row fully restricts what the value can do at this sink (why), or null when it is only an annotation. `PgqInterceptor.barrier` holds it, and rows without one have no `barrier` field. When two queries return the same row (`id`, `kind`, `text`), the one with a barrier is kept, so a query can return a cheap generic row and a stricter one can add the barrier. All rows of a `UNION` need the same columns: return `cast(NULL, 'STRING') AS barrier` in a branch that has none.
+
+The decision belongs to the query, which sees the sink. A `query` confinement is a barrier on `location.href = "/search?q=" + v`, but not on `script.src = "https://tags.example.com/t.js?id=" + v`, where the fixed host serves whatever the id picks. The pack's `lib/barriers.pgq` holds its policy, and lists what is not a barrier and why. js-recon hides findings with a barrier row from the console unless `--show-explained-fp`, and writes `suppressed` and `suppressReason` for each finding.
+
+```ts
+RETURN c.id AS id, 'sink' AS kind, p.name + ': same-origin URLs only' AS text,
+  'the browser throws on a URL of another origin' AS barrier, c.file AS file, c.line AS line, c.col AS col
 ```
 
 ## Writing pgq files
