@@ -102,10 +102,10 @@ interface PGRule {
 | `uses`         | `$name` in a query is the list of `id`s of that selector's rows. This is how you chain selectors: message handlers to listener functions to `event.data` reads. If any selector in `uses` has no rows, this selector has none either, and its queries don't run.                                                                                                                                                |
 | `from`         | Keep only the rows that a value from one of these selectors flows into. Each finding then carries the `source` row and the number of `hops`.                                                                                                                                                                                                                                                                    |
 | `mode`         | How `from` flows are followed. `strict` follows `FLOWS_TO`, `ARGUMENT_TO` and `RETURNS_TO` from the source node to the sink node. `lenient` also widens both ends through up to 3 wrapping expressions, such as `location.hash.slice(1)` or `el.innerHTML = tpl(x)`. `deep` (the default) repeats `lenient` for 4 rounds, which gets past opaque calls such as `new URLSearchParams(location.search).get("q")`. |
-| `maxHops`      | The longest flow kept. Defaults to 8.                                                                                                                                                                                                                                                                                                                                                                           |
+| `maxHops`      | The longest flow, in `FLOWS_TO`/`ARGUMENT_TO`/`RETURNS_TO` hops. Defaults to 8. The search stops at this limit instead of filtering longer flows afterwards. `0` matches only a source inside the sink expression. One flow query goes at most 30 hops, so in `strict` and `lenient` a value above 30 acts as 30; `deep` adds up hops over its 4 rounds.                                                        |
 | `interceptors` | What could stop a value at this sink. The queries run once per finding of a selector in `return` that has `from`, and their rows go on the finding as `interceptors`. See [Interceptors](#interceptors).                                                                                                                                                                                                        |
 | `confinements` | How the value ends up in this sink: the fixed structure around the tainted part, such as a same-origin path or a query string. Run like `interceptors`, and their rows go on the finding as `confinements`. See [Confinements](#confinements).                                                                                                                                                                  |
-| `exclusions`   | What makes a finding moot: a flow that can't run, such as a sink in a fallback branch for browsers without `JSON`. Run like `interceptors`, with the same parameters; any row drops the finding for that source. See [Exclusions](#exclusions).                                                                                                                                                              |
+| `exclusions`   | What makes a finding moot: a flow that can't run, such as a sink in a fallback branch for browsers without `JSON`. Run like `interceptors`, with the same parameters; any row drops the finding for that source. See [Exclusions](#exclusions).                                                                                                                                                                 |
 | `return`       | A rule's findings: the union of these selectors' rows, without duplicates. A bare `PGCypher` counts as a selector of one query.                                                                                                                                                                                                                                                                                 |
 
 Every query must `RETURN id`. A selector whose rows become findings (in `return`) or sources (in `from`) must also return `file, line, col`; one used only through `uses` can return just `id`. A missing column is a runtime error for its rule. A label with no table in the graph (an AST type that never occurs in it) gives no rows, not an error.
@@ -114,12 +114,12 @@ Every query must `RETURN id`. A selector whose rows become findings (in `return`
 
 An interceptor is something on the path that could stop a value from reaching the sink in a usable form: a guard condition, or a sanitizer. A sink selector lists them in `interceptors`, because they belong to that sink. Each query gets these parameters:
 
-| Parameter | Value                                                                                              |
-| --------- | -------------------------------------------------------------------------------------------------- |
-| `$sink`   | The finding's node id.                                                                             |
-| `$source` | The source node id.                                                                                |
-| `$flow`   | The source, the expressions wrapping it (as `lenient` widens a source), and every node they reach. |
-| `$found`  | The ids that the selector's earlier interceptor queries returned, in order.                        |
+| Parameter | Value                                                                                                                        |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `$sink`   | The finding's node id.                                                                                                       |
+| `$source` | The source node id.                                                                                                          |
+| `$flow`   | The source, the expressions wrapping it (as `lenient` widens a source), and every node they reach.                           |
+| `$found`  | The ids that the selector's earlier interceptor queries returned, in order.                                                  |
 | `$path`   | The node ids from the source to the sink, in order, as for [confinements](#confinements). Traced only when a query names it. |
 
 An interceptor query must `RETURN id, file, line, col, kind, text`, and may return a [`barrier`](#barriers). Rows are deduplicated and sorted by position. `$found` lets a query build on the earlier ones: one query finds the `if` tests that read the tainted value, and a later one looks inside them for `x.indexOf("http:") > -1`. The [taintwire-queries](https://github.com/js-recon/taintwire-queries) pack's `lib/interceptors.pgq` is a full set.
@@ -138,22 +138,22 @@ RETURN t.id AS id, 'if' AS kind, 'must be true' AS text, t.file AS file, t.line 
 };
 ```
 
-`$flow` follows one widening round, not the four of `deep`, so a value that passes two opaque calls before the condition isn't in it.
+`$flow` follows one widening round, not the four of `deep`, so a value that passes two opaque calls before the condition isn't in it. It isn't limited by the rule's `maxHops`.
 
-`$path` is for sanitizers: `$flow` holds every node the source reaches, so a call such as `Number(x)` in it may sit on a different branch than the sink's value. A query that requires the call on `$path` (or between two consecutive `$path` nodes, where the flow jumped over a call that wraps the value) only reports a sanitizer the value really passes. The pack's `lib/interceptors.pgq` reports guards (`if`, `ternary`, `and-or`, `early-exit`, `switch`, `parse`, `string`), checks on the tainted value in them (`check`), and sanitizers on `$path` (`sanitizer`: number, html, url-encoded, regex-escaped, fixed alternatives).
+`$path` is for sanitizers: `$flow` holds every node the source reaches, so a call such as `Number(x)` in it may sit on a different branch than the sink's value. A query that requires the call on `$path` (or between two consecutive `$path` nodes, where the flow jumped over a call that wraps the value) only reports a sanitizer the value really passes. The pack's `lib/interceptors.pgq` reports guards (`if`, `ternary`, `and-or`, `early-exit`, `switch`, `parse`, `string`), checks on the tainted value in them (`check`), guards whose test holds no tainted value, such as a feature flag (`gate`), an `e.origin`/`e.source` check or a per-instance key compared in a guard (`message-auth`), and sanitizers on `$path` (`sanitizer`: number, also through `formatMoney`-style wrappers, html, url-encoded, regex-escaped, fixed alternatives, and `allowlisted, else <default>`). `annotationInterceptors` returns the same rows without barriers, for rules a sanitizer can't make safe.
 
 ### Confinements
 
 A confinement describes how the value ends up in the sink: the fixed structure around the tainted part that limits what it can do. `"/login?next=" + v` puts `v` in a same-origin query string, and ``$(`#item-${v}`)`` makes it part of a selector that can't start with `<`. An interceptor is a condition on the path or a change to the value; a confinement is a position. A sink selector lists them in `confinements`. They run once per finding, like interceptors, with these parameters:
 
-| Parameter | Value                                                                                                                                                    |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `$sink`   | The finding's node id.                                                                                                                                   |
-| `$source` | The source node id.                                                                                                                                      |
-| `$flow`   | Every node the source reaches, as `deep` follows it: a source behind `new URLSearchParams(location.search).get("q")` reaches the same nodes as the rule. |
-| `$path`   | The node ids from the source to the sink, in order. When the flow ends inside the sink expression, the path closes with the expressions up to the sink.  |
+| Parameter | Value                                                                                                                                                                                         |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `$sink`   | The finding's node id.                                                                                                                                                                        |
+| `$source` | The source node id.                                                                                                                                                                           |
+| `$flow`   | Every node the source reaches, as `deep` follows it: a source behind `new URLSearchParams(location.search).get("q")` is followed as the rule follows it. Not limited by the rule's `maxHops`. |
+| `$path`   | The node ids from the source to the sink, in order. When the flow ends inside the sink expression, the path closes with the expressions up to the sink.                                       |
 
-A confinement query must `RETURN id, file, line, col, kind, text`, and may return a [`barrier`](#barriers). Rows are deduplicated and sorted by position. `$path` lets a query look at a string join anywhere on the way, not only at the sink: `list_position($path, n.id)` gives a node's place on it, so a query can pick the join nearest the sink. The [taintwire-queries](https://github.com/js-recon/taintwire-queries) pack's `lib/confinements.pgq` reports `path`, `query`, `fragment`, `origin`, `selector` and `sink` confinements.
+A confinement query must `RETURN id, file, line, col, kind, text`, and may return a [`barrier`](#barriers). Rows are deduplicated and sorted by position. `$path` lets a query look at a string join anywhere on the way, not only at the sink: `list_position($path, n.id)` gives a node's place on it, so a query can pick the join nearest the sink. The [taintwire-queries](https://github.com/js-recon/taintwire-queries) pack's `lib/confinements.pgq` reports `path`, `query`, `fragment`, `origin`, `selector`, `sink` and `host` (`hostConfinements`: the page's own `location.hostname`/`host`/`origin`) confinements. Its lists are functions: `confinements(NAVIGATION)` takes the kinds that count as a barrier for the rule, from `lib/barriers.pgq`.
 
 ```ts
 export const sink: PGSelector = {
@@ -173,7 +173,7 @@ RETURN c.id AS id, 'sink' AS kind, p.name + ': same-origin URLs only' AS text, c
 
 An interceptor or confinement row may also `RETURN barrier`: a string when the row fully restricts what the value can do at this sink (why), or null when it is only an annotation. `PgqInterceptor.barrier` holds it, and rows without one have no `barrier` field. When two queries return the same row (`id`, `kind`, `text`), the one with a barrier is kept, so a query can return a cheap generic row and a stricter one can add the barrier. All rows of a `UNION` need the same columns: return `cast(NULL, 'STRING') AS barrier` in a branch that has none.
 
-The decision belongs to the query, which sees the sink. A `query` confinement is a barrier on `location.href = "/search?q=" + v`, but not on `script.src = "https://tags.example.com/t.js?id=" + v`, where the fixed host serves whatever the id picks. The pack's `lib/barriers.pgq` holds its policy, and lists what is not a barrier and why. js-recon hides findings with a barrier row from the console unless `--show-explained-fp`, and writes `suppressed` and `suppressReason` for each finding.
+The decision belongs to the query, which sees the sink. A `query` confinement is a barrier on `location.href = "/search?q=" + v`, but not on `script.src = "https://tags.example.com/t.js?id=" + v`, where the fixed host serves whatever the id picks. The pack's `lib/barriers.pgq` holds its policy, and lists what is not a barrier and why. In taintwire-queries, `path`, `query`, `fragment` and `origin` are barriers on navigation and link sinks; on a resource URL (`src`, `data`, `codebase`, `xlink:href`, or a `setAttribute` with a computed name) only `fragment` is, and on request URLs `query` and `fragment`. Guards, `gate`, `message-auth`, URL encoding and HTML escaping are never barriers. A sanitizer is one only where it fully restricts the value for that sink: a number, a full HTML sanitizer before an HTML sink, a full regex escape before a regex sink, fixed alternatives, a strict allowlist. js-recon hides findings with a barrier row from the console unless `--show-explained-fp`, and writes `suppressed` and `suppressReason` for each finding.
 
 ```ts
 RETURN c.id AS id, 'sink' AS kind, p.name + ': same-origin URLs only' AS text,
@@ -263,11 +263,11 @@ interface PgqFinding {
     kind?: string;
     source?: { id: string; file: string; line: number; col: number; kind?: string };
     hops?: number;
-    interceptors?: { id: string; file: string; line: number; col: number; kind: string; text: string }[];
-    confinements?: { id: string; file: string; line: number; col: number; kind: string; text: string }[];
+    interceptors?: { id: string; file: string; line: number; col: number; kind: string; text: string; barrier?: string }[];
+    confinements?: { id: string; file: string; line: number; col: number; kind: string; text: string; barrier?: string }[];
 }
 ```
 
-Runs `rules` on `graph`. Each selector is evaluated once per call, however many rules use it. A rule that fails goes into `errors`, and the remaining rules still run. `onRule` is called after each rule, failed or not, with the number of rules done so far. `graph.code(finding.id)` returns the finding's source text.
+Runs `rules` on `graph`. Each selector is evaluated once per call, however many rules use it. Within one call, a query with the same text and parameters runs once and its rows are reused, so an interceptor that reads only `$sink` runs once per sink. Queries must be read-only and deterministic: anything they change happens only once per call. A rule that fails goes into `errors`, and the remaining rules still run. `onRule` is called after each rule, failed or not, with the number of rules done so far. `graph.code(finding.id)` returns the finding's source text.
 
 For a big graph, open the saved file read-only: `PookieGraph.open("app.pg", { readOnly: true })`.
