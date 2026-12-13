@@ -7,7 +7,7 @@ sidebar_position: 7
 A PookieGraph's memory has two parts:
 
 - **Ladybug's buffer pool:** native memory for graph pages and for the working memory of loads and queries.
-- **The JS heap:** ASTs and rows while `addFiles()` parses and flattens files.
+- **The JS heap:** ASTs and rows while `addFiles()` parses and flattens files. `runPgq()` also keeps every query result of a call, flow searches included, until it returns, so its heap grows with the number of distinct queries and their rows; run fewer rules per call to bound it.
 
 ## Buffer pool and threads
 
