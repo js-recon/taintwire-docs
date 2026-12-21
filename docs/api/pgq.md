@@ -169,6 +169,12 @@ RETURN c.id AS id, 'sink' AS kind, p.name + ': same-origin URLs only' AS text, c
 };
 ```
 
+#### Function summaries
+
+Graphs built with taintwire 0.2.0-alpha.10 or later can include `returnsParamOrFalsy` in a function node's `props` JSON. Its value is the zero-based index of a parameter the function returns unchanged. Other return paths produce a falsy value. Queries can use the summary when a call resolves to a single function.
+
+The query pack uses the summary to recognize when a helper preserves `location.search` or `location.hash` in the query string or fragment of a fixed URL. The property is absent from older graphs. Rebuild a graph to use the summary.
+
 ### Barriers
 
 An interceptor or confinement row may also `RETURN barrier`: a string when the row fully restricts what the value can do at this sink (why), or null when it is only an annotation. `PgqInterceptor.barrier` holds it, and rows without one have no `barrier` field. When two queries return the same row (`id`, `kind`, `text`), the one with a barrier is kept, so a query can return a cheap generic row and a stricter one can add the barrier. All rows of a `UNION` need the same columns: return `cast(NULL, 'STRING') AS barrier` in a branch that has none.
